@@ -459,6 +459,7 @@ enum net_verdict net_if_try_send_data(struct net_if *iface, struct net_pkt *pkt,
 	struct net_context *context = net_pkt_context(pkt);
 	struct net_linkaddr *dst = net_pkt_lladdr_dst(pkt);
 	enum net_verdict verdict = NET_OK;
+	net_sa_family_t family;
 	int status = -EIO;
 
 	if (!net_if_flag_is_set(iface, NET_IF_LOWER_UP) ||
@@ -521,12 +522,18 @@ enum net_verdict net_if_try_send_data(struct net_if *iface, struct net_pkt *pkt,
 
 	/* If the ll dst address is not set check if it is present in the nbr
 	 * cache.
+	 *
+	 * The family is read once, before the call. A prepare function that
+	 * returns NET_CONTINUE has handed the packet over (IPv6 neighbor
+	 * discovery pending queue, fragmentation): it can be sent, freed and
+	 * its memory reused by another packet before this thread runs again,
+	 * so the packet must not be looked at after the call.
 	 */
-	if (IS_ENABLED(CONFIG_NET_IPV6) && net_pkt_family(pkt) == NET_AF_INET6) {
-		verdict = net_ipv6_prepare_for_send(pkt);
-	}
+	family = net_pkt_family(pkt);
 
-	if (IS_ENABLED(CONFIG_NET_IPV4) && net_pkt_family(pkt) == NET_AF_INET) {
+	if (IS_ENABLED(CONFIG_NET_IPV6) && family == NET_AF_INET6) {
+		verdict = net_ipv6_prepare_for_send(pkt);
+	} else if (IS_ENABLED(CONFIG_NET_IPV4) && family == NET_AF_INET) {
 		verdict = net_ipv4_prepare_for_send(pkt);
 	}
 
@@ -1065,7 +1072,39 @@ void net_if_mcast_monitor(struct net_if *iface,
 #define net_if_mcast_monitor(...)
 #endif /* CONFIG_NET_NATIVE_IPV4 || CONFIG_NET_NATIVE_IPV6 */
 
+#if defined(CONFIG_NET_IPV6) || defined(CONFIG_NET_IPV4_ACD)
+/* A valid address is preferred while added and deprecated once removed. */
+static inline void ifaddr_set_valid(struct net_if_addr *ifaddr)
+{
+	ifaddr->addr_state = ifaddr->is_added ? NET_ADDR_PREFERRED :
+						NET_ADDR_DEPRECATED;
+}
+#endif /* CONFIG_NET_IPV6 || CONFIG_NET_IPV4_ACD */
+
 #if defined(CONFIG_NET_IPV6)
+/* Returns the interface owning the address with its lock held, or NULL. */
+static struct net_if *ipv6_ifaddr_iface_lock(struct net_if_addr *ifaddr)
+{
+	STRUCT_SECTION_FOREACH(net_if, iface) {
+		struct net_if_ipv6 *ipv6;
+
+		net_if_lock(iface);
+
+		ipv6 = iface->config.ip.ipv6;
+		if (ipv6 != NULL) {
+			ARRAY_FOR_EACH(ipv6->unicast, i) {
+				if (&ipv6->unicast[i] == ifaddr) {
+					return iface;
+				}
+			}
+		}
+
+		net_if_unlock(iface);
+	}
+
+	return NULL;
+}
+
 int net_if_config_ipv6_get(struct net_if *iface, struct net_if_ipv6 **ipv6)
 {
 	int ret = 0;
@@ -1305,8 +1344,14 @@ static void dad_timeout(struct k_work *work)
 			net_sprint_ipv6_addr(&ifaddr->address.in6_addr),
 			ifaddr->ifindex);
 
-		ifaddr->addr_state = NET_ADDR_PREFERRED;
 		iface = net_if_get_by_index(ifaddr->ifindex);
+		if (iface == NULL) {
+			continue;
+		}
+
+		net_if_lock(iface);
+		ifaddr_set_valid(ifaddr);
+		net_if_unlock(iface);
 
 		net_mgmt_event_notify_with_info(NET_EVENT_IPV6_DAD_SUCCEED,
 						iface,
@@ -1771,17 +1816,15 @@ out:
 
 static void address_expired(struct net_if_addr *ifaddr)
 {
+	struct net_if *iface;
+
 	NET_DBG("IPv6 address %s is expired",
 		net_sprint_ipv6_addr(&ifaddr->address.in6_addr));
 
-	STRUCT_SECTION_FOREACH(net_if, iface) {
-		ARRAY_FOR_EACH(iface->config.ip.ipv6->unicast, i) {
-			if (&iface->config.ip.ipv6->unicast[i] == ifaddr) {
-				net_if_ipv6_addr_rm(iface,
-					&iface->config.ip.ipv6->unicast[i].address.in6_addr);
-				return;
-			}
-		}
+	iface = ipv6_ifaddr_iface_lock(ifaddr);
+	if (iface != NULL) {
+		net_if_ipv6_addr_rm(iface, &ifaddr->address.in6_addr);
+		net_if_unlock(iface);
 	}
 }
 
@@ -1984,20 +2027,39 @@ static inline int z_vrfy_net_if_ipv6_addr_lookup_by_index(
 #include <zephyr/syscalls/net_if_ipv6_addr_lookup_by_index_mrsh.c>
 #endif
 
-void net_if_ipv6_addr_update_lifetime(struct net_if_addr *ifaddr,
-				      uint32_t vlifetime)
+void net_if_ipv6_addr_update_lifetime_locked(struct net_if_addr *ifaddr,
+					     uint32_t vlifetime)
 {
+	/* Lock order: interface lock, then the global lock. */
 	k_mutex_lock(&lock, K_FOREVER);
 
 	NET_DBG("Updating expire time of %s by %u secs",
 		net_sprint_ipv6_addr(&ifaddr->address.in6_addr),
 		vlifetime);
 
-	ifaddr->addr_state = NET_ADDR_PREFERRED;
+	/* An address in DAD stays tentative until DAD completes. */
+	if (ifaddr->addr_state != NET_ADDR_TENTATIVE) {
+		ifaddr_set_valid(ifaddr);
+	}
 
 	address_start_timer(ifaddr, vlifetime);
 
 	k_mutex_unlock(&lock);
+}
+
+void net_if_ipv6_addr_update_lifetime(struct net_if_addr *ifaddr,
+				      uint32_t vlifetime)
+{
+	struct net_if *iface;
+
+	iface = ipv6_ifaddr_iface_lock(ifaddr);
+	if (iface == NULL) {
+		return;
+	}
+
+	net_if_ipv6_addr_update_lifetime_locked(ifaddr, vlifetime);
+
+	net_if_unlock(iface);
 }
 
 static struct net_if_addr *ipv6_addr_find(struct net_if *iface,
@@ -2043,7 +2105,7 @@ static inline void net_if_addr_init(struct net_if_addr *ifaddr,
 			net_sprint_ipv6_addr(addr),
 			vlifetime);
 
-		net_if_ipv6_addr_update_lifetime(ifaddr, vlifetime);
+		net_if_ipv6_addr_update_lifetime_locked(ifaddr, vlifetime);
 	} else {
 		ifaddr->is_infinite = true;
 	}
@@ -2075,6 +2137,12 @@ struct net_if_addr *net_if_ipv6_addr_add(struct net_if *iface,
 		if (!ifaddr->is_added) {
 			atomic_inc(&ifaddr->atomic_ref);
 			ifaddr->is_added = true;
+			/* Undo the demotion done on removal. An address still
+			 * in DAD stays tentative until DAD completes.
+			 */
+			if (ifaddr->addr_state == NET_ADDR_DEPRECATED) {
+				ifaddr->addr_state = NET_ADDR_PREFERRED;
+			}
 		}
 
 		goto out;
@@ -2160,12 +2228,30 @@ bool net_if_ipv6_addr_rm(struct net_if *iface, const struct net_in6_addr *addr)
 		goto out;
 	}
 
+	ifaddr = ipv6_addr_find(iface, addr);
+	if (ifaddr != NULL && !ifaddr->is_added) {
+		/* The remaining references belong to the users of the
+		 * address, only they may release them.
+		 */
+		NET_DBG("Address %s already removed",
+			net_sprint_ipv6_addr(addr));
+		result = false;
+		goto out;
+	}
+
 	ret = net_if_addr_unref(iface, NET_AF_INET6, addr, &ifaddr);
 	if (ret > 0) {
 		NET_DBG("Address %s still in use (ref %d)",
 			net_sprint_ipv6_addr(addr), ret);
 		result = false;
 		ifaddr->is_added = false;
+		/* Existing users keep the address, source selection picks
+		 * it only as a last resort. An address still in DAD stays
+		 * tentative until DAD completes.
+		 */
+		if (ifaddr->addr_state == NET_ADDR_PREFERRED) {
+			ifaddr->addr_state = NET_ADDR_DEPRECATED;
+		}
 		goto out;
 	} else if (ret < 0) {
 		NET_DBG("Address %s not found (%d)",
@@ -4494,7 +4580,7 @@ void net_if_ipv4_acd_succeeded(struct net_if *iface, struct net_if_addr *ifaddr)
 		net_sprint_ipv4_addr(&ifaddr->address.in_addr),
 		ifaddr->ifindex);
 
-	ifaddr->addr_state = NET_ADDR_PREFERRED;
+	ifaddr_set_valid(ifaddr);
 
 	net_mgmt_event_notify_with_info(NET_EVENT_IPV4_ACD_SUCCEED, iface,
 					&ifaddr->address.in_addr,
@@ -4645,6 +4731,12 @@ struct net_if_addr *net_if_ipv4_addr_add(struct net_if *iface,
 		if (!ifaddr->is_added) {
 			atomic_inc(&ifaddr->atomic_ref);
 			ifaddr->is_added = true;
+			/* Undo the demotion done on removal. An address still
+			 * in ACD stays tentative until ACD completes.
+			 */
+			if (ifaddr->addr_state == NET_ADDR_DEPRECATED) {
+				ifaddr->addr_state = NET_ADDR_PREFERRED;
+			}
 		}
 
 		goto out;
@@ -4758,12 +4850,30 @@ bool net_if_ipv4_addr_rm(struct net_if *iface, const struct net_in_addr *addr)
 		goto out;
 	}
 
+	ifaddr = ipv4_addr_find(iface, addr);
+	if (ifaddr != NULL && !ifaddr->is_added) {
+		/* The remaining references belong to the users of the
+		 * address, only they may release them.
+		 */
+		NET_DBG("Address %s already removed",
+			net_sprint_ipv4_addr(addr));
+		result = false;
+		goto out;
+	}
+
 	ret = net_if_addr_unref(iface, NET_AF_INET, addr, &ifaddr);
 	if (ret > 0) {
 		NET_DBG("Address %s still in use (ref %d)",
 			net_sprint_ipv4_addr(addr), ret);
 		result = false;
 		ifaddr->is_added = false;
+		/* Existing users keep the address, it is no longer offered
+		 * as a source for new connections. An address still in ACD
+		 * stays tentative until ACD completes.
+		 */
+		if (ifaddr->addr_state == NET_ADDR_PREFERRED) {
+			ifaddr->addr_state = NET_ADDR_DEPRECATED;
+		}
 		goto out;
 	} else if (ret < 0) {
 		NET_DBG("Address %s not found (%d)",
@@ -6367,8 +6477,11 @@ void net_if_call_timestamp_cb(struct net_pkt *pkt)
 
 void net_if_add_tx_timestamp(struct net_pkt *pkt)
 {
-	k_fifo_put(&tx_ts_queue, pkt);
+	/* Take the reference first: the timestamp thread may preempt the
+	 * caller as soon as the packet is queued, and drop its reference.
+	 */
 	net_pkt_ref(pkt);
+	k_fifo_put(&tx_ts_queue, pkt);
 }
 #endif /* CONFIG_NET_PKT_TIMESTAMP_THREAD */
 

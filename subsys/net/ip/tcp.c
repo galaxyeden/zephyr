@@ -1940,12 +1940,15 @@ static void tcp_cleanup_recv_queue(struct k_work *work)
 
 	k_mutex_lock(&conn->lock, K_FOREVER);
 
-	NET_DBG("[%p] cleanup recv queue len %zd seq %u", conn,
-		net_buf_frags_len(conn->queue_recv_data),
-		tcp_get_seq(conn->queue_recv_data));
+	/* The queue may have been dropped after this work was scheduled. */
+	if (conn->queue_recv_data != NULL) {
+		NET_DBG("[%p] cleanup recv queue len %zd seq %u", conn,
+			net_buf_frags_len(conn->queue_recv_data),
+			tcp_get_seq(conn->queue_recv_data));
 
-	net_buf_unref(conn->queue_recv_data);
-	conn->queue_recv_data = NULL;
+		net_buf_unref(conn->queue_recv_data);
+		conn->queue_recv_data = NULL;
+	}
 
 	k_mutex_unlock(&conn->lock);
 }
@@ -2366,10 +2369,10 @@ out:
 
 static uint32_t seq_scale(uint32_t seq)
 {
-	return seq + (k_ticks_to_ns_floor32(k_uptime_ticks()) >> 6);
+	return seq + (uint32_t)(k_ticks_to_ns_floor64(k_uptime_ticks()) >> 6);
 }
 
-static uint8_t unique_key[16]; /* MD5 128 bits as described in RFC6528 */
+ZTESTABLE_STATIC uint8_t unique_key[16]; /* Secret key hashed into the ISN, RFC 6528 ch 3 */
 static bool unique_key_valid;
 
 /* The secret key must not be known to an off-path attacker, otherwise the
@@ -2395,10 +2398,31 @@ static int tcp_init_isn_key(void)
 	return ret;
 }
 
-static uint32_t tcpv6_init_isn(struct net_in6_addr *saddr,
-			       struct net_in6_addr *daddr,
-			       uint16_t sport,
-			       uint16_t dport)
+/* ISN hash: the first 32 bits of SHA-256 over the secret key and the four-tuple */
+static int tcp_isn_hash(const void *buf, size_t len, uint32_t *isn)
+{
+	static bool failure_logged;
+	uint8_t hash[PSA_HASH_LENGTH(PSA_ALG_SHA_256)];
+	size_t hash_len;
+	psa_status_t status;
+
+	status = psa_hash_compute(PSA_ALG_SHA_256, buf, len, hash, sizeof(hash), &hash_len);
+	if (status != PSA_SUCCESS) {
+		if (!failure_logged) {
+			NET_ERR("Cannot compute TCP ISN hash (%d), using random ISN", status);
+			failure_logged = true;
+		}
+
+		return -EIO;
+	}
+
+	*isn = UNALIGNED_GET((uint32_t *)&hash[0]);
+
+	return 0;
+}
+
+static int tcpv6_isn_hash(struct net_in6_addr *saddr, struct net_in6_addr *daddr, uint16_t sport,
+			  uint16_t dport, uint32_t *isn)
 {
 	struct {
 		uint8_t key[sizeof(unique_key)];
@@ -2413,21 +2437,13 @@ static uint32_t tcpv6_init_isn(struct net_in6_addr *saddr,
 		.dport = dport
 	};
 
-	uint8_t hash[16];
-	size_t hash_len;
-
 	memcpy(buf.key, unique_key, sizeof(buf.key));
 
-	psa_hash_compute(PSA_ALG_SHA_256, (const unsigned char *)&buf, sizeof(buf),
-			 hash, sizeof(hash), &hash_len);
-
-	return seq_scale(UNALIGNED_GET((uint32_t *)&hash[0]));
+	return tcp_isn_hash(&buf, sizeof(buf), isn);
 }
 
-static uint32_t tcpv4_init_isn(struct net_in_addr *saddr,
-			       struct net_in_addr *daddr,
-			       uint16_t sport,
-			       uint16_t dport)
+static int tcpv4_isn_hash(struct net_in_addr *saddr, struct net_in_addr *daddr, uint16_t sport,
+			  uint16_t dport, uint32_t *isn)
 {
 	struct {
 		uint8_t key[sizeof(unique_key)];
@@ -2442,41 +2458,47 @@ static uint32_t tcpv4_init_isn(struct net_in_addr *saddr,
 		.dport = dport
 	};
 
-	uint8_t hash[16];
-	size_t hash_len;
+	memcpy(buf.key, unique_key, sizeof(buf.key));
 
-	memcpy(buf.key, unique_key, sizeof(unique_key));
+	return tcp_isn_hash(&buf, sizeof(buf), isn);
+}
 
-	psa_hash_compute(PSA_ALG_SHA_256, (const unsigned char *)&buf, sizeof(buf),
-			 hash, sizeof(hash), &hash_len);
+ZTESTABLE_STATIC int tcp_isn_hash_addr(struct net_sockaddr *saddr, struct net_sockaddr *daddr,
+				       uint32_t *isn)
+{
+	int ret;
 
-	return seq_scale(UNALIGNED_GET((uint32_t *)&hash[0]));
+	ret = tcp_init_isn_key();
+	if (ret != 0) {
+		return ret;
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV6) && saddr->sa_family == NET_AF_INET6) {
+		return tcpv6_isn_hash(&net_sin6(saddr)->sin6_addr, &net_sin6(daddr)->sin6_addr,
+				      net_sin6(saddr)->sin6_port, net_sin6(daddr)->sin6_port, isn);
+	}
+
+	if (IS_ENABLED(CONFIG_NET_IPV4) && saddr->sa_family == NET_AF_INET) {
+		return tcpv4_isn_hash(&net_sin(saddr)->sin_addr, &net_sin(daddr)->sin_addr,
+				      net_sin(saddr)->sin_port, net_sin(daddr)->sin_port, isn);
+	}
+
+	return -EAFNOSUPPORT;
 }
 
 #else
 
-#define tcpv6_init_isn(...) (0UL)
-#define tcpv4_init_isn(...) (0UL)
-#define tcp_init_isn_key() (-ENOTSUP)
+#define tcp_isn_hash_addr(saddr, daddr, isn) (-ENOTSUP)
+#define seq_scale(seq) (seq)
 
 #endif /* CONFIG_NET_TCP_ISN_RFC6528 */
 
 static uint32_t tcp_init_isn(struct net_sockaddr *saddr, struct net_sockaddr *daddr)
 {
-	if (IS_ENABLED(CONFIG_NET_TCP_ISN_RFC6528) && tcp_init_isn_key() == 0) {
-		if (IS_ENABLED(CONFIG_NET_IPV6) &&
-		    saddr->sa_family == NET_AF_INET6) {
-			return tcpv6_init_isn(&net_sin6(saddr)->sin6_addr,
-					      &net_sin6(daddr)->sin6_addr,
-					      net_sin6(saddr)->sin6_port,
-					      net_sin6(daddr)->sin6_port);
-		} else if (IS_ENABLED(CONFIG_NET_IPV4) &&
-			   saddr->sa_family == NET_AF_INET) {
-			return tcpv4_init_isn(&net_sin(saddr)->sin_addr,
-					      &net_sin(daddr)->sin_addr,
-					      net_sin(saddr)->sin_port,
-					      net_sin(daddr)->sin_port);
-		}
+	uint32_t isn = 0U;
+
+	if (IS_ENABLED(CONFIG_NET_TCP_ISN_RFC6528) && tcp_isn_hash_addr(saddr, daddr, &isn) == 0) {
+		return seq_scale(isn);
 	}
 
 	return sys_rand32_get();
@@ -2792,9 +2814,12 @@ static void tcp_queue_recv_data(struct tcp *conn, struct net_pkt *pkt,
 				inserted = true;
 			} else {
 				if (end_offset < len) {
-					if (end_offset) {
-						net_buf_remove_mem(conn->queue_recv_data,
-								   end_offset);
+					/* The new packet starts inside the last
+					 * queued fragment, so trim the overlap off
+					 * the end of that fragment.
+					 */
+					if (end_offset > 0) {
+						net_buf_remove_mem(last, end_offset);
 					}
 
 					/* Put new data after pending data */
@@ -2816,6 +2841,7 @@ static void tcp_queue_recv_data(struct tcp *conn, struct net_pkt *pkt,
 				/* error in sequence list, drop it */
 				net_buf_unref(conn->queue_recv_data);
 				conn->queue_recv_data = NULL;
+				k_work_cancel_delayable(&conn->recv_queue_timer);
 			}
 		} else {
 			NET_DBG("[%p] Cannot add new data to queue", conn);
@@ -2826,10 +2852,11 @@ static void tcp_queue_recv_data(struct tcp *conn, struct net_pkt *pkt,
 	}
 
 	if (inserted) {
-		/* We need to keep the received data but free the pkt */
+		/* The buffer is owned by the queue now, or was freed with it */
 		pkt->buffer = NULL;
 
-		if (!k_work_delayable_is_pending(&conn->recv_queue_timer)) {
+		if (conn->queue_recv_data != NULL &&
+		    !k_work_delayable_is_pending(&conn->recv_queue_timer)) {
 			k_work_reschedule_for_queue(
 				&tcp_work_q, &conn->recv_queue_timer,
 				K_MSEC(CONFIG_NET_TCP_RECV_QUEUE_TIMEOUT));
