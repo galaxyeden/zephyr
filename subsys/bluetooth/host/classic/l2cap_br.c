@@ -5192,6 +5192,21 @@ static void check_fixed_channel(struct bt_l2cap_chan *chan)
 	}
 }
 
+/* A receiver returning -EINPROGRESS owns the reference it was given until it
+ * calls bt_l2cap_chan_recv_complete(), while the caller still releases its own.
+ */
+static int l2cap_br_chan_recv(struct bt_l2cap_chan *chan, struct net_buf *buf)
+{
+	int err;
+
+	err = chan->ops->recv(chan, net_buf_ref(buf));
+	if (err != -EINPROGRESS) {
+		net_buf_unref(buf);
+	}
+
+	return err;
+}
+
 #if defined(CONFIG_BT_L2CAP_RET_FC)
 static bool bt_l2cap_br_check_tx_seq_out_of_sequence(struct bt_l2cap_br_chan *br_chan,
 						     uint16_t tx_seq)
@@ -5669,6 +5684,14 @@ static int bt_l2cap_br_recv_seg(struct bt_l2cap_br_chan *br_chan, struct net_buf
 		} else {
 			br_chan->_sdu_len = net_buf_pull_le16(seg);
 		}
+
+		if (br_chan->_sdu_len > br_chan->rx.mtu) {
+			LOG_WRN("SDU exceeds MTU");
+			net_buf_unref(br_chan->_sdu);
+			br_chan->_sdu = NULL;
+			bt_l2cap_chan_disconnect(&br_chan->chan);
+			return -ESHUTDOWN;
+		}
 	}
 
 	if (!br_chan->_sdu) {
@@ -5681,7 +5704,7 @@ static int bt_l2cap_br_recv_seg(struct bt_l2cap_br_chan *br_chan, struct net_buf
 		return -ESHUTDOWN;
 	}
 
-	if ((br_chan->_sdu->len + seg->len) > br_chan->_sdu_len) {
+	if ((net_buf_frags_len(br_chan->_sdu) + seg->len) > br_chan->_sdu_len) {
 		LOG_ERR("SDU length mismatch");
 		net_buf_unref(br_chan->_sdu);
 		br_chan->_sdu = NULL;
@@ -5700,10 +5723,11 @@ static int bt_l2cap_br_recv_seg(struct bt_l2cap_br_chan *br_chan, struct net_buf
 		return -ESHUTDOWN;
 	}
 
-	LOG_DBG("chan %p len %zu / %zu", br_chan, br_chan->_sdu->len, br_chan->_sdu_len);
+	LOG_DBG("chan %p len %zu / %zu", br_chan, net_buf_frags_len(br_chan->_sdu),
+		br_chan->_sdu_len);
 
 	if ((sar == BT_L2CAP_CONTROL_SAR_UNSEG) || (sar == BT_L2CAP_CONTROL_SAR_END)) {
-		if (br_chan->_sdu->len < br_chan->_sdu_len) {
+		if (net_buf_frags_len(br_chan->_sdu) < br_chan->_sdu_len) {
 			LOG_ERR("SDU length mismatch");
 			net_buf_unref(br_chan->_sdu);
 			br_chan->_sdu = NULL;
@@ -5929,7 +5953,7 @@ valid_frame:
 		goto done;
 	}
 
-	err = br_chan->chan.ops->recv(&br_chan->chan, buf);
+	err = l2cap_br_chan_recv(&br_chan->chan, buf);
 	if (err < 0) {
 		if (err != -EINPROGRESS) {
 			LOG_ERR("err %d", err);
@@ -6108,7 +6132,7 @@ void bt_l2cap_br_recv(struct bt_conn *conn, struct net_buf *buf)
 		bt_l2cap_br_ret_fc_recv(BR_CHAN(chan), buf);
 	} else {
 #endif /* CONFIG_BT_L2CAP_RET_FC */
-		chan->ops->recv(chan, buf);
+		(void)l2cap_br_chan_recv(chan, buf);
 #if defined(CONFIG_BT_L2CAP_RET_FC)
 	}
 #endif /* CONFIG_BT_L2CAP_RET_FC */

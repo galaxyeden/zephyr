@@ -101,6 +101,10 @@ static struct bt_mesh_blob_target *target_get(struct bt_mesh_blob_cli *cli,
 {
 	struct bt_mesh_blob_target *target;
 
+	if (cli->inputs == NULL) {
+		return NULL;
+	}
+
 	TARGETS_FOR_EACH(cli, target) {
 		if (target->addr == addr) {
 			return target;
@@ -264,7 +268,7 @@ static int chunk_idx_decode(struct net_buf_simple *buf)
 static void block_set(struct bt_mesh_blob_cli *cli, uint16_t block_idx)
 {
 	cli->block.number = block_idx;
-	cli->block.offset = block_idx * (1UL << cli->xfer->block_size_log);
+	cli->block.offset = block_idx * BIT64(cli->xfer->block_size_log);
 	cli->block.size = blob_block_size(cli->xfer->size, cli->xfer->block_size_log,
 					  block_idx);
 	cli->block.chunk_count =
@@ -813,7 +817,7 @@ static void caps_collected(struct bt_mesh_blob_cli *cli)
 	}
 
 	while (success &&
-	       (1UL << cli->caps.max_block_size_log) >
+	       BIT64(cli->caps.max_block_size_log) >
 	       (cli->caps.max_chunk_size * cli->caps.max_chunks)) {
 		cli->caps.max_block_size_log--;
 	}
@@ -1218,14 +1222,44 @@ static int handle_xfer_status(const struct bt_mesh_model *mod, struct bt_mesh_ms
 	info.phase = net_buf_simple_pull_u8(buf);
 
 	if (buf->len) {
+		if (buf->len < sizeof(info.id)) {
+			LOG_WRN("Invalid BLOB ID length: %u", buf->len);
+			return -EINVAL;
+		}
+
 		info.id = net_buf_simple_pull_le64(buf);
 	}
 
-	if (buf->len >= 7) {
+	/* BLOB Size, Block Size Log, Transfer MTU Size and Blocks Not Received are either all
+	 * present or all absent (MshMBTv1.0 4.4).
+	 */
+	if (buf->len) {
+		uint32_t block_count;
+
+		if (buf->len < sizeof(info.size) + sizeof(info.block_size_log) +
+				   sizeof(info.mtu_size)) {
+			LOG_WRN("Invalid message length: %u", buf->len);
+			return -EINVAL;
+		}
+
 		info.size = net_buf_simple_pull_le32(buf);
 		info.block_size_log = net_buf_simple_pull_u8(buf);
 		info.mtu_size = net_buf_simple_pull_le16(buf);
-		info.missing_blocks = net_buf_simple_pull(buf, buf->len);
+
+		/* Block Size Log range is 0x06 to 0x20 (MshMBTv1.0 3.1.1.3). */
+		if (info.block_size_log < 0x06 || info.block_size_log > 0x20) {
+			LOG_WRN("Invalid block size log: %u", info.block_size_log);
+			return -EINVAL;
+		}
+
+		/* The block size can be 2^32, so compute the block count in 64 bits. */
+		block_count = DIV_ROUND_UP((uint64_t)info.size, BIT64(info.block_size_log));
+		if (buf->len != DIV_ROUND_UP(block_count, 8)) {
+			LOG_WRN("Invalid Blocks Not Received length: %u", buf->len);
+			return -EINVAL;
+		}
+
+		info.missing_blocks = net_buf_simple_pull_mem(buf, buf->len);
 	}
 
 	LOG_DBG("status: %u %s phase: %u %s", info.status,
@@ -1297,6 +1331,16 @@ static int handle_block_report(const struct bt_mesh_model *mod, struct bt_mesh_m
 	};
 	struct bt_mesh_blob_target *target;
 
+	if (cli->state != BT_MESH_BLOB_CLI_STATE_BLOCK_START &&
+	    cli->state != BT_MESH_BLOB_CLI_STATE_BLOCK_SEND &&
+	    cli->state != BT_MESH_BLOB_CLI_STATE_BLOCK_CHECK) {
+		/* In Pull mode, reports can arrive after the block has ended, for example
+		 * through a Friend queue.
+		 */
+		LOG_DBG("Wrong state: %d", cli->state);
+		return -EBUSY;
+	}
+
 	if (!cli->xfer) {
 		return -EINVAL;
 	}
@@ -1317,8 +1361,9 @@ static int handle_block_report(const struct bt_mesh_model *mod, struct bt_mesh_m
 		int idx;
 
 		idx = chunk_idx_decode(buf);
-		if (idx < 0) {
-			return idx;
+		if (idx < 0 || idx >= cli->block.chunk_count) {
+			LOG_ERR("Invalid encoding");
+			return -EINVAL;
 		}
 
 		blob_chunk_missing_set(status.block.missing, idx, true);
@@ -1350,6 +1395,13 @@ static int handle_block_status(const struct bt_mesh_model *mod, struct bt_mesh_m
 	size_t len;
 	int idx;
 
+	if (cli->state != BT_MESH_BLOB_CLI_STATE_BLOCK_START &&
+	    cli->state != BT_MESH_BLOB_CLI_STATE_BLOCK_SEND &&
+	    cli->state != BT_MESH_BLOB_CLI_STATE_BLOCK_CHECK) {
+		LOG_WRN("Wrong state: %d", cli->state);
+		return -EBUSY;
+	}
+
 	target = target_get(cli, ctx->addr);
 	if (!target) {
 		return -ENOENT;
@@ -1360,8 +1412,16 @@ static int handle_block_status(const struct bt_mesh_model *mod, struct bt_mesh_m
 	status.missing = status_and_format >> 6;
 	status.block.number = net_buf_simple_pull_le16(buf);
 	chunk_size = net_buf_simple_pull_le16(buf);
-	status.block.chunk_count =
-		DIV_ROUND_UP(cli->block.size, chunk_size);
+	/* Chunk Size 0 is Prohibited (MshMBTv1.0 3.1.2.3) */
+	if (chunk_size == 0U) {
+		LOG_WRN("Invalid chunk size");
+		return -EINVAL;
+	}
+
+	/* The client owns the Chunk Size state (MshMBTv1.0 6.2.4), so the received value must not
+	 * be used to size the missing chunks bitfield.
+	 */
+	status.block.chunk_count = cli->block.chunk_count;
 
 	LOG_DBG("status: %u block: %u encoding: %u", status.status,
 		status.block.number, status.missing);
@@ -1526,6 +1586,8 @@ int bt_mesh_blob_cli_send(struct bt_mesh_blob_cli *cli,
 			  const struct bt_mesh_blob_xfer *xfer,
 			  const struct bt_mesh_blob_io *io)
 {
+	size_t block_size;
+
 	if (bt_mesh_blob_cli_is_busy(cli)) {
 		LOG_ERR("BLOB Client is busy");
 		return -EBUSY;
@@ -1535,6 +1597,20 @@ int bt_mesh_blob_cli_send(struct bt_mesh_blob_cli *cli,
 	    xfer->block_size_log > 0x20 || xfer->chunk_size < 8 ||
 	    xfer->chunk_size > BLOB_TX_CHUNK_SIZE) {
 		LOG_ERR("Incompatible transfer parameters");
+		return -EINVAL;
+	}
+
+	/* No block is larger than the first one, so its chunk count bounds the chunk count
+	 * of every block. Compare sizes to avoid truncating the chunk count to uint16_t.
+	 */
+	block_size = xfer->size;
+	if (xfer->block_size_log < 32U && block_size > BIT(xfer->block_size_log)) {
+		block_size = BIT(xfer->block_size_log);
+	}
+
+	if (block_size > (size_t)CONFIG_BT_MESH_BLOB_CHUNK_COUNT_MAX * xfer->chunk_size) {
+		LOG_ERR("Too many chunks: block size %zu, chunk size %u, max %d", block_size,
+			xfer->chunk_size, CONFIG_BT_MESH_BLOB_CHUNK_COUNT_MAX);
 		return -EINVAL;
 	}
 
@@ -1549,11 +1625,6 @@ int bt_mesh_blob_cli_send(struct bt_mesh_blob_cli *cli,
 	}
 
 	block_set(cli, 0);
-
-	if (cli->block.chunk_count > CONFIG_BT_MESH_BLOB_CHUNK_COUNT_MAX) {
-		LOG_ERR("Too many chunks");
-		return -EINVAL;
-	}
 
 	if (!targets_reset(cli)) {
 		LOG_ERR("No valid targets");

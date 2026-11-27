@@ -112,7 +112,7 @@ static void set_receive_state_changed_cb(struct bt_conn *conn, void *data)
 	err = bt_conn_get_info(conn, &conn_info);
 	__ASSERT_NO_MSG(err == 0);
 
-	if (conn_info.state != BT_CONN_STATE_CONNECTED ||
+	if (conn_info.state != BT_CONN_STATE_CONNECTED || internal_state->attr == NULL ||
 	    !bt_gatt_is_subscribed(conn, internal_state->attr, BT_GATT_CCC_NOTIFY)) {
 		return;
 	}
@@ -341,6 +341,9 @@ static void scan_delegator_security_changed(struct bt_conn *conn,
 					    bt_security_t level,
 					    enum bt_security_err err)
 {
+	if (!bt_conn_is_type(conn, BT_CONN_TYPE_LE)) {
+		return;
+	}
 
 	if (err != 0 || level < BT_SECURITY_L2 || !bt_le_bond_exists(conn->id, &conn->le.dst)) {
 		return;

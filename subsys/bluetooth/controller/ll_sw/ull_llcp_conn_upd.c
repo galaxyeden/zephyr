@@ -622,12 +622,16 @@ static void lp_cu_st_wait_rx_conn_update_ind(struct ll_conn *conn, struct proc_c
 		ctx->state = LP_CU_STATE_WAIT_INSTANT;
 		break;
 	case LP_CU_EVT_UNKNOWN:
+		/* CPR is over; release the collision state set when it was sent */
+		llcp_rr_set_incompat(conn, INCOMPAT_NO_COLLISION);
 		/* Unsupported in peer, so disable locally for this connection */
 		feature_unmask_features(conn, LL_FEAT_BIT_CONN_PARAM_REQ);
 		ctx->data.cu.error = BT_HCI_ERR_UNSUPP_REMOTE_FEATURE;
 		lp_cu_ntf_complete(conn, ctx, evt, param);
 		break;
 	case LP_CU_EVT_REJECT:
+		/* CPR is over; release the collision state set when it was sent */
+		llcp_rr_set_incompat(conn, INCOMPAT_NO_COLLISION);
 		ctx->data.cu.error = pdu->llctrl.reject_ext_ind.error_code;
 		lp_cu_ntf_complete(conn, ctx, evt, param);
 		break;
@@ -789,6 +793,12 @@ void llcp_lp_cu_rx(struct ll_conn *conn, struct proc_ctx *ctx, struct node_rx_pd
 		/* Invalid behaviour */
 		/* Invalid PDU received so terminate connection */
 		conn->llcp_terminate.reason_final = BT_HCI_ERR_LMP_PDU_NOT_ALLOWED;
+
+		/* Release any retained RX node before completing the procedure,
+		 * the node would otherwise be leaked
+		 */
+		llcp_rx_node_release(ctx);
+
 		lp_cu_complete(conn, ctx);
 		break;
 	}
@@ -1404,6 +1414,12 @@ void llcp_rp_cu_rx(struct ll_conn *conn, struct proc_ctx *ctx, struct node_rx_pd
 		/* Invalid behaviour */
 		/* Invalid PDU received so terminate connection */
 		conn->llcp_terminate.reason_final = BT_HCI_ERR_LMP_PDU_NOT_ALLOWED;
+
+		/* Release any retained RX node before completing the procedure,
+		 * the node would otherwise be leaked
+		 */
+		llcp_rx_node_release(ctx);
+
 		rp_cu_complete(conn, ctx);
 		break;
 	}
