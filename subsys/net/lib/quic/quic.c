@@ -3487,7 +3487,15 @@ ZTESTABLE_STATIC void quic_endpoint_notify_streams_closed(struct quic_endpoint *
 		 * streams on it, is closed. Other connections, including a
 		 * new one that reuses the context of a closed one, are not.
 		 */
+		k_mutex_lock(&endpoints_lock, K_FOREVER);
 		affected = sys_slist_find(&ctx->endpoints, &ep->node, NULL);
+		k_mutex_unlock(&endpoints_lock);
+
+		/* The stream list is changed under streams_lock: a stream that
+		 * is released at the same time unlinks itself holding only that
+		 * lock.
+		 */
+		k_mutex_lock(&streams_lock, K_FOREVER);
 
 		SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&ctx->streams, stream, tmp, node) {
 			if (stream->ep == ep) {
@@ -3509,6 +3517,8 @@ ZTESTABLE_STATIC void quic_endpoint_notify_streams_closed(struct quic_endpoint *
 				ep->is_closing_notified = true;
 			}
 		}
+
+		k_mutex_unlock(&streams_lock);
 
 		/* A listening socket is closed only by its own endpoint, not by
 		 * a connection that goes away before it is accepted. The
@@ -3855,6 +3865,13 @@ static struct quic_endpoint *find_local_endpoint(const struct net_sockaddr *loca
 			continue;
 		}
 
+		/* The connections of a listener share its address, only the
+		 * listener itself is looked for
+		 */
+		if (!endpoints[i]->is_server || endpoints[i]->parent != NULL) {
+			continue;
+		}
+
 		if (IS_ENABLED(CONFIG_NET_IPV4) && local_addr->sa_family == NET_AF_INET) {
 			struct net_sockaddr_in *laddr_in =
 				net_sin(net_sad(&endpoints[i]->local_addr));
@@ -3867,8 +3884,13 @@ static struct quic_endpoint *find_local_endpoint(const struct net_sockaddr *loca
 					      &net_sin(local_addr)->sin_addr) &&
 			    (net_sin(local_addr)->sin_port == 0 ||
 			     laddr_in->sin_port == net_sin(local_addr)->sin_port)) {
-				ep = endpoints[i];
-				quic_endpoint_ref(ep);
+				/* No reference is taken on a listener that
+				 * is being freed
+				 */
+				if (quic_endpoint_ref_unless_zero(endpoints[i])) {
+					ep = endpoints[i];
+				}
+
 				break;
 			}
 		}
@@ -3886,8 +3908,13 @@ check_next:
 					      &net_sin6(local_addr)->sin6_addr) &&
 			    (net_sin6(local_addr)->sin6_port == 0 ||
 			     laddr_in->sin6_port == net_sin6(local_addr)->sin6_port)) {
-				ep = endpoints[i];
-				quic_endpoint_ref(ep);
+				/* No reference is taken on a listener that
+				 * is being freed
+				 */
+				if (quic_endpoint_ref_unless_zero(endpoints[i])) {
+					ep = endpoints[i];
+				}
+
 				break;
 			}
 		}
@@ -5564,7 +5591,6 @@ static void quic_endpoint_init(struct quic_endpoint *ep)
 	ep->rx_fc.max_data = CONFIG_QUIC_INITIAL_MAX_DATA;
 	ep->rx_fc.bytes_received = 0;
 	ep->rx_fc.max_data_sent = CONFIG_QUIC_INITIAL_MAX_DATA;
-	ep->rx_fc.need_window_update = false;
 	ep->rx_sl.max_bidi = CONFIG_QUIC_INITIAL_MAX_STREAMS_BIDI;
 	ep->rx_sl.max_uni = CONFIG_QUIC_INITIAL_MAX_STREAMS_UNI;
 	ep->rx_sl.open_bidi = 0;
@@ -6165,6 +6191,7 @@ static struct quic_stream *quic_stream_init(struct quic_stream *stream)
 	stream->read_closed = false;
 	stream->stop_sending_error_code = QUIC_ERROR_NO_ERROR;
 	stream->tx_reset = false;
+	stream->tx_final_size = 0;
 
 	return stream;
 }
@@ -7262,7 +7289,7 @@ ZTESTABLE_STATIC void quic_connection_accept_enqueue(struct quic_endpoint *child
 	}
 
 	child_ctx->listen = NULL;
-	child_ctx->stream_id_counter = 0ULL;
+	memset(child_ctx->stream_id_counter, 0, sizeof(child_ctx->stream_id_counter));
 	child_ctx->id = connection_ids++;
 	child_ctx->is_listening = false;
 
@@ -7964,8 +7991,11 @@ ZTESTABLE_STATIC struct quic_stream *quic_find_stream(struct quic_context *ctx,
 {
 	struct quic_stream *stream, *tmp, *found = NULL;
 
-	/* Look up stream in connection's stream list */
+	/* Look up stream in connection's stream list, which is changed
+	 * under streams_lock
+	 */
 	k_mutex_lock(&contexts_lock, K_FOREVER);
+	k_mutex_lock(&streams_lock, K_FOREVER);
 
 	SYS_SLIST_FOR_EACH_CONTAINER_SAFE(&ctx->streams, stream, tmp, node) {
 		/* A stream ID is only unique within one connection. The
@@ -7987,6 +8017,7 @@ ZTESTABLE_STATIC struct quic_stream *quic_find_stream(struct quic_context *ctx,
 		break;
 	}
 
+	k_mutex_unlock(&streams_lock);
 	k_mutex_unlock(&contexts_lock);
 
 	return found;
@@ -8002,6 +8033,7 @@ static struct quic_stream *quic_find_stream_by_id(struct quic_endpoint *ep,
 	int i;
 
 	k_mutex_lock(&contexts_lock, K_FOREVER);
+	k_mutex_lock(&streams_lock, K_FOREVER);
 
 	for (i = 0; i < ARRAY_SIZE(contexts); i++) {
 		struct quic_context *ctx = &contexts[i];
@@ -8020,6 +8052,7 @@ static struct quic_stream *quic_find_stream_by_id(struct quic_endpoint *ep,
 	}
 
 out:
+	k_mutex_unlock(&streams_lock);
 	k_mutex_unlock(&contexts_lock);
 	return found;
 }
@@ -9676,8 +9709,14 @@ static void receive_data(int sock, struct quic_endpoint *ep_hint)
 	ep->pending.len = 0;
 	ep->pending.pos = 0;
 
-	len = zsock_recvfrom(sock, ep->pending.data, sizeof(ep->pending.data), 0,
-			     (struct net_sockaddr *)&addr, &addrlen);
+	/* The socket service can report a socket that has nothing to read:
+	 * a poll result of a closed socket can be delivered for a new socket
+	 * that got the same descriptor. A blocking read would then stop the
+	 * service thread, and with it every QUIC socket, until that socket
+	 * receives something.
+	 */
+	len = zsock_recvfrom(sock, ep->pending.data, sizeof(ep->pending.data),
+			     ZSOCK_MSG_DONTWAIT, (struct net_sockaddr *)&addr, &addrlen);
 	if (len <= 0) {
 		if (len < 0) {
 			NET_DBG("recv (%d)", -errno);
@@ -9742,6 +9781,14 @@ out:
 	/* Release the reference taken for this endpoint above. */
 	quic_endpoint_unref(ep);
 }
+
+#if defined(CONFIG_NET_TEST)
+/* Let tests run the socket service handler for a socket */
+void quic_test_receive_data(int sock, struct quic_endpoint *ep_hint)
+{
+	receive_data(sock, ep_hint);
+}
+#endif /* CONFIG_NET_TEST */
 
 static void quic_svc_handler(struct net_socket_service_event *pev)
 {
