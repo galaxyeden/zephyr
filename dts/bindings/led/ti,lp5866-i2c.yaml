@@ -1,0 +1,5 @@
+description: Texas Instruments LP5866 LED matrix controller on I2C bus
+
+compatible: "ti,lp5866"
+
+include: ["i2c-device.yaml", "ti,lp586x-common.yaml"]

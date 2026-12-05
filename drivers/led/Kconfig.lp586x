@@ -11,8 +11,19 @@ config LP586X
 		DT_HAS_TI_LP5864_ENABLED || \
 		DT_HAS_TI_LP5866_ENABLED || \
 		DT_HAS_TI_LP5868_ENABLED
-	select I2C
+	select I2C if $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5860),i2c) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5861),i2c) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5862),i2c) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5864),i2c) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5866),i2c) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5868),i2c)
+	select SPI if $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5860),spi) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5861),spi) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5862),spi) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5864),spi) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5866),spi) || \
+		      $(dt_compat_on_bus,$(DT_COMPAT_TI_LP5868),spi)
 	help
-	  Enable driver for the Texas Instruments LP586X I2C LED
-	  matrix controllers. It supports: LP5860, LP5861, LP5862,
-	  LP5864, LP5866 and LP5868.
+	  Enable driver for the Texas Instruments LP586X LED matrix
+	  controllers attached to an I2C or SPI bus. It supports: LP5860,
+	  LP5861, LP5862, LP5864, LP5866 and LP5868.

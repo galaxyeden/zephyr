@@ -1,0 +1,65 @@
+# Copyright (c) 2026 Draeger
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Common properties for Texas Instruments LP586X LED matrix controllers
+
+  The LP586X controllers drive LED dots arranged as scan lines (SW0, SW1, ...)
+  by 18 constant current sinks (CS0 to CS17). The index of a dot is computed
+  as (scan_line * 18 + current_sink). The number of scan lines depends on the
+  model: LP5860 (11), LP5861 (1), LP5862 (2), LP5864 (4), LP5866 (6) and
+  LP5868 (8).
+
+  The controllers can be attached to either an I2C or a SPI bus, depending on
+  the level of their IFS pin.
+
+include: led-controller.yaml
+
+properties:
+  enable-gpios:
+    type: phandle-array
+    description: |
+      GPIO to use to enable/disable the controller.
+  vsync-en:
+    type: boolean
+    description: |
+      If enabled the controller will wait for a vertical synchronization signal
+      before updating the LED states. This is useful to avoid visual artifacts
+      when the LEDs are used as backlight for a display.
+      The vertical synchronization signal must be provided externally.
+      If not enabled the controller will update the LED states immediately when
+      a change is requested.
+  phase-shift-en:
+    type: boolean
+    description: |
+      If enabled a phase shift is activated for each current sink to avoid the
+      current overshot when turning on LEDs simultaneously.
+  exp-scale-en:
+    type: boolean
+    description: |
+      If enabled an exponential dimming scale curve is used for LED brightness
+      control. A linear dimming scale curve is used else.
+  max-current-ma:
+    type: int
+    default: 15
+    enum: [3, 5, 10, 15, 20, 30, 40, 50]
+    description: |
+      Maximum current per current sink, in mA. This sets the full scale of
+      the dot current and PWM brightness control. The default value of 15 mA
+      matches the hardware reset value.
+  scan-lines:
+    type: int
+    description: |
+      Number of scan lines (SW0 to SW<scan-lines - 1>) actually used. Using
+      fewer scan lines increases the duty cycle of each line. LED indexes
+      must be lower than (scan-lines * 18). Defaults to the maximum number of
+      scan lines supported by the model.
+
+child-binding:
+  properties:
+    label:
+      required: true
+    index:
+      required: true
+    color-mapping:
+      required: true

@@ -1,0 +1,8 @@
+# Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+description: Texas Instruments LP5868 LED matrix controller on SPI bus
+
+compatible: "ti,lp5868"
+
+include: ["spi-device.yaml", "ti,lp586x-common.yaml"]

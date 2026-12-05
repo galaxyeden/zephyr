@@ -9,7 +9,7 @@ Overview
 
 This sample controls LED dots connected to an LP586x LED matrix controller.
 
-The LP586x family consists of I2C LED matrix controllers with 18 constant
+The LP586x family consists of I2C or SPI LED matrix controllers with 18 constant
 current sinks and a configurable number of scan lines:
 
 - LP5861: 1 scan line,  18 LED dots
@@ -58,8 +58,8 @@ Each child node represents one LED or a group of consecutive LED dots:
 Building and Running
 ********************
 
-This sample requires an LP586x LED matrix controller connected to the I2C bus.
-Adapt the overlay to match your board's I2C bus alias and hardware address.
+This sample requires an LP586x LED matrix controller connected to an I2C or
+SPI bus. Adapt the overlay to match your board's bus and hardware address.
 
 An example overlay for boards with an Arduino-compatible I2C connector is
 provided in :file:`boards/arduino_i2c.overlay`. It configures an LP5864
